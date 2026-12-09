@@ -3416,13 +3416,43 @@ def compose_up(use_vpn: bool, services: list[str] | None = None) -> None:
         command.append("--remove-orphans")
     if services:
         command.extend(services)
-    subprocess.run(command, check=True, cwd=ROOT)
+    run_compose_with_retries(command, "Starting the containers")
 
 
 def compose_pull(use_vpn: bool) -> None:
     """Download every image the compose file names, so a moved tag or latest gets the new build."""
     compose_file = ROOT / ("docker-compose.yml" if use_vpn else "docker-compose.novpn.yml")
-    subprocess.run(docker_command() + ["compose", "-f", str(compose_file), "pull"], check=True, cwd=ROOT)
+    run_compose_with_retries(docker_command() + ["compose", "-f", str(compose_file), "pull"], "Downloading the images")
+
+
+# Seconds to wait before each retry. Image registries sometimes refuse a burst of
+# downloads ("error from registry: retry-after"), and home networks drop out; a
+# short wait is usually enough. Compose keeps what it already downloaded.
+COMPOSE_RETRY_WAITS = (10, 30)
+
+
+def run_compose_with_retries(
+    command: list[str],
+    what: str,
+    waits: Iterable[int] = COMPOSE_RETRY_WAITS,
+    run: Callable[..., Any] = subprocess.run,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
+    waits = list(waits)
+    for attempt in range(len(waits) + 1):
+        try:
+            run(command, check=True, cwd=ROOT)
+            return
+        except subprocess.CalledProcessError:
+            if attempt == len(waits):
+                raise
+            wait = waits[attempt]
+            print(
+                f"{what} failed. This is often a busy image registry or a network drop-out.\n"
+                f"Trying again in {wait} seconds (attempt {attempt + 2} of {len(waits) + 1})...",
+                file=sys.stderr,
+            )
+            sleep(wait)
 
 
 def parse_running_image_tags(text: str) -> dict[str, str]:
