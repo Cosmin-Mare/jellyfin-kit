@@ -93,7 +93,7 @@ jobs:
         shell: wsl-bash {0}
     steps:
       - uses: actions/checkout@v4
-      - uses: Vampire/setup-wsl@v5
+      - uses: Vampire/setup-wsl@v7
         with:
           distribution: Ubuntu-24.04
           additional-packages: python3 curl

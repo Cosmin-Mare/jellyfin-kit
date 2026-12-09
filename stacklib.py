@@ -3425,9 +3425,43 @@ def compose_pull(use_vpn: bool) -> None:
     subprocess.run(docker_command() + ["compose", "-f", str(compose_file), "pull"], check=True, cwd=ROOT)
 
 
+def parse_running_image_tags(text: str) -> dict[str, str]:
+    """Tags of this stack's containers from `docker ps --format '{{.Names}}\t{{.Image}}'`."""
+    tags = {}
+    for line in text.splitlines():
+        name, _, image = line.strip().partition("\t")
+        key = name.strip().upper()
+        if key not in IMAGE_REPOS or not image:
+            continue
+        last = image.rsplit("/", 1)[-1]
+        tags[key] = last.rsplit(":", 1)[1] if ":" in last else "latest"
+    return tags
+
+
+def running_image_tags() -> dict[str, str]:
+    """The version each program runs at right now. The installer refresh rewrites the
+    compose files before this runs, so they cannot say what was running before."""
+    try:
+        result = subprocess.run(
+            docker_command()
+            + ["ps", "--filter", f"label=com.docker.compose.project={STACK_PROJECT}", "--format", "{{.Names}}\t{{.Image}}"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, SetupError):
+        return {}
+    return parse_running_image_tags(result.stdout) if result.returncode == 0 else {}
+
+
 def compose_image_tags(text: str) -> dict[str, str]:
     """IMAGE_TAG_<NAME> defaults written in a compose file, such as {'SONARR': '4.0.20'}."""
     return dict(re.findall(r"\$\{IMAGE_TAG_([A-Z]+):-([^}]+)\}", text))
+
+
+def in_use_image_tags(use_vpn: bool) -> dict[str, str]:
+    """The installer's versions for the programs this install runs. Gluetun only runs with the VPN."""
+    return {name: tag for name, tag in IMAGE_TAGS.items() if use_vpn or name != "GLUETUN"}
 
 
 def effective_image_tags(defaults: Mapping[str, str], env: Mapping[str, str]) -> dict[str, str]:
@@ -4000,11 +4034,7 @@ def install(
                 continue
             raise SetupError(blocked)
     prepare_directories(settings)
-    compose_path = ROOT / ("docker-compose.yml" if settings.vpn_enabled else "docker-compose.novpn.yml")
-    env_now = merged_env()
-    before_tags = effective_image_tags(
-        compose_image_tags(compose_path.read_text(encoding="utf-8")) if compose_path.exists() else {}, env_now
-    )
+    before_tags = running_image_tags() if update and not configure_only else {}
     (ROOT / "docker-compose.yml").write_text(
         render_compose(True, gluetun_names, cloudflare=use_tunnel, cloudflare_local=local_tunnel),
         encoding="utf-8",
@@ -4014,7 +4044,7 @@ def install(
         encoding="utf-8",
     )
     if update and not configure_only:
-        after_tags = effective_image_tags(IMAGE_TAGS, env_now)
+        after_tags = effective_image_tags(in_use_image_tags(settings.vpn_enabled), merged_env())
         changes = describe_version_changes(before_tags, after_tags)
         print("Version changes:" if changes else "No pinned version changed. Checking for newer builds of the same tags...")
         for line in changes:

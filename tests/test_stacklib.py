@@ -841,7 +841,17 @@ class StacklibTests(unittest.TestCase):
         changes = stacklib.describe_version_changes(before, after)
         self.assertEqual(changes, ["  Sonarr: 4.0.20 -> 4.0.21", "  Bazarr: now 1.6.2"])
         self.assertEqual(stacklib.compose_image_tags(stacklib.render_compose(True)), stacklib.IMAGE_TAGS)
+        running = stacklib.parse_running_image_tags(
+            "sonarr\tghcr.io/linuxserver/sonarr:4.0.20\n"
+            "prowlarr\tlscr.io/linuxserver/prowlarr\n"
+            "gluetun\tqmcgaw/gluetun:v3.41.3\n"
+            "cloudflared\tcloudflare/cloudflared:latest\n"
+            "someone-else\tnginx:1.27\n"
+        )
+        self.assertEqual(running, {"SONARR": "4.0.20", "PROWLARR": "latest", "GLUETUN": "v3.41.3"})
         self.assertTrue(stacklib.build_parser().parse_args(["--update"]).update)
+        self.assertNotIn("GLUETUN", stacklib.in_use_image_tags(use_vpn=False))
+        self.assertIn("GLUETUN", stacklib.in_use_image_tags(use_vpn=True))
 
     def test_auth_patch_relaxes_servarr_login(self):
         with TemporaryDirectory() as tmp:
