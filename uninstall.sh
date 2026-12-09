@@ -124,11 +124,23 @@ if [[ "$REMOVE_TAILSCALE" != 1 ]]; then
   fi
 fi
 
+# Root runs commands directly. Anyone else needs sudo for system changes.
+can_root() {
+  [[ "$(id -u)" == 0 ]] || command -v sudo >/dev/null 2>&1
+}
+as_root() {
+  if [[ "$(id -u)" == 0 ]]; then
+    "$@"
+  else
+    sudo "$@"
+  fi
+}
+
 DOCKER=()
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   DOCKER=(docker)
-elif command -v sudo >/dev/null 2>&1 && sudo docker info >/dev/null 2>&1; then
-  DOCKER=(sudo docker)
+elif command -v docker >/dev/null 2>&1 && can_root && as_root docker info >/dev/null 2>&1; then
+  DOCKER=(as_root docker)
 fi
 
 if [[ ${#DOCKER[@]} -gt 0 ]]; then
@@ -150,24 +162,30 @@ else
 fi
 
 echo "Removing settings and unfinished downloads..."
-rm -rf "$ROOT/config" "$ROOT/downloads" "$ROOT/.env" "$ROOT/credentials.txt"
+rm -rf "${ROOT:?}/config" "${ROOT:?}/downloads" "${ROOT:?}/.env" "${ROOT:?}/credentials.txt"
 
 if [[ "$DELETE_MEDIA" == 1 ]]; then
   echo "Removing movies and shows..."
-  rm -rf "$ROOT/media"
+  rm -rf "${ROOT:?}/media"
 else
   echo "Kept ${ROOT}/media"
 fi
 
 if [[ "$REMOVE_TAILSCALE" == 1 ]]; then
   echo "Removing Tailscale..."
-  if command -v tailscale >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1; then
-    sudo tailscale down || true
+  if command -v tailscale >/dev/null 2>&1 && can_root; then
+    as_root tailscale down || true
   fi
-  if command -v apt-get >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1; then
-    sudo apt-get remove -y tailscale || true
-  elif command -v dnf >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1; then
-    sudo dnf remove -y tailscale || true
+  if ! can_root; then
+    echo "Removing Tailscale needs root. Rerun as root, or install sudo."
+  elif command -v apt-get >/dev/null 2>&1; then
+    as_root apt-get remove -y tailscale || true
+  elif command -v dnf >/dev/null 2>&1; then
+    as_root dnf remove -y tailscale || true
+  elif command -v pacman >/dev/null 2>&1; then
+    as_root pacman -Rns --noconfirm tailscale || true
+  elif command -v zypper >/dev/null 2>&1; then
+    as_root zypper --non-interactive remove tailscale || true
   else
     echo "Tailscale is still installed. Remove it with the package manager on this computer, then rerun with --tailscale if you want this script to try again."
   fi
@@ -177,11 +195,17 @@ if [[ "$REMOVE_DOCKER" == 1 ]]; then
   echo "Removing Docker..."
   if [[ "$(uname -s)" != "Linux" ]]; then
     echo "On a Mac or Windows PC, quit Docker Desktop and uninstall it from the Applications folder."
-  elif command -v apt-get >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1; then
-    sudo apt-get purge -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin docker-ce-rootless-extras || true
-    sudo rm -rf /var/lib/docker /var/lib/containerd || true
-  elif command -v dnf >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1; then
-    sudo dnf remove -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin || true
+  elif ! can_root; then
+    echo "Removing Docker needs root. Rerun as root, or install sudo."
+  elif command -v apt-get >/dev/null 2>&1; then
+    as_root apt-get purge -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin docker-ce-rootless-extras || true
+    as_root rm -rf /var/lib/docker /var/lib/containerd || true
+  elif command -v dnf >/dev/null 2>&1; then
+    as_root dnf remove -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin || true
+  elif command -v pacman >/dev/null 2>&1; then
+    as_root pacman -Rns --noconfirm docker docker-compose || true
+  elif command -v zypper >/dev/null 2>&1; then
+    as_root zypper --non-interactive remove docker docker-compose || true
   else
     echo "Docker is still installed. Remove it with the package manager on this computer."
   fi
