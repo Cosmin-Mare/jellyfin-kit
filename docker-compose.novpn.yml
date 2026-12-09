@@ -86,6 +86,24 @@ services:
       - "${RADARR_PORT:-7878}:7878"
     restart: unless-stopped
 
+  bazarr:
+    image: ghcr.io/linuxserver/bazarr:${IMAGE_TAG_BAZARR:-1.6.2}
+    container_name: bazarr
+    environment:
+      - PUID=${PUID}
+      - PGID=${PGID}
+      - TZ=${TZ}
+    volumes:
+      - ${CONFIG_DIR}/bazarr:/config
+      - ${MEDIA_DIR}/movies:/movies
+      - ${MEDIA_DIR}/tv:/tv
+    ports:
+      - "${BAZARR_PORT:-6767}:6767"
+    depends_on:
+      - sonarr
+      - radarr
+    restart: unless-stopped
+
   seerr:
     image: ghcr.io/seerr-team/seerr:${IMAGE_TAG_SEERR:-v3.5.0}
     container_name: seerr

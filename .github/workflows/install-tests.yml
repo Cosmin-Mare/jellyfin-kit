@@ -1,0 +1,151 @@
+name: Install tests
+
+# Runs on every push and pull request, and once a week on its own. The weekly
+# run catches a program changing its API under a pinned version's neighbours,
+# or a distro changing its packages, before a new user finds it.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: install-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Shell lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck -S warning install.sh uninstall.sh script.sh tests/install/in-container.sh
+
+  unit:
+    name: Unit tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m unittest discover -s tests -v
+      - name: Dry run prints the plan without Docker
+        run: bash install.sh --dry-run
+      - name: Committed compose files match the installer
+        run: |
+          python stacklib.py --render-only
+          git diff --exit-code docker-compose.yml docker-compose.novpn.yml
+
+  no-docker:
+    name: Clear message without Docker (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The install stops and says to install Docker Desktop
+        run: |
+          if command -v docker >/dev/null; then echo "This runner has Docker; the check needs one without it."; exit 1; fi
+          set +e
+          bash install.sh --yes --no-vpn >out.txt 2>&1
+          code=$?
+          set -e
+          cat out.txt
+          test "$code" -ne 0
+          grep -q "Install Docker Desktop" out.txt
+
+  bootstrap:
+    name: Bootstrap on ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - debian:12
+          - debian:13
+          - ubuntu:22.04
+          - ubuntu:24.04
+          - fedora:42
+          - rockylinux/rockylinux:9
+          - almalinux:9
+          - archlinux:latest
+          - opensuse/tumbleweed
+          - alpine:3.22
+    steps:
+      - uses: actions/checkout@v4
+      - name: curl | bash as root, no Python, no sudo
+        run: docker run --rm -v "$PWD":/src:ro "${{ matrix.image }}" sh /src/tests/install/in-container.sh bootstrap
+
+  bootstrap-wsl:
+    name: Bootstrap on Windows (WSL, Ubuntu 24.04)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: wsl-bash {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Vampire/setup-wsl@v5
+        with:
+          distribution: Ubuntu-24.04
+          additional-packages: python3 curl
+      - name: Unit tests, dry run, and compose files inside WSL
+        # Copied off the Windows drive: /mnt/c does not keep Linux file modes.
+        run: |
+          rm -rf ~/kit && cp -r . ~/kit && cd ~/kit
+          python3 -m unittest discover -s tests
+          bash install.sh --dry-run
+          bash install.sh --render-only
+          grep -q "container_name: bazarr" docker-compose.yml
+
+  full-from-scratch:
+    name: Full install from scratch on ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [debian:12, ubuntu:24.04, fedora:42]
+    steps:
+      - uses: actions/checkout@v4
+      - name: The installer installs Docker, starts it, and links the stack
+        run: |
+          docker run --rm --privileged -v /var/lib/docker -v "$PWD":/src:ro "${{ matrix.image }}" \
+            sh /src/tests/install/in-container.sh full
+
+  full-runner:
+    name: Full install, update, uninstall on ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install
+        run: ./install.sh --yes --no-vpn --subtitles ro,en
+      - run: python3 tests/install/smoke.py
+      - name: Second run keeps everything working
+        run: ./install.sh --yes --no-vpn
+      - run: python3 tests/install/smoke.py
+      - name: Update pulls images and keeps the links
+        run: ./install.sh --yes --no-vpn --update
+      - run: python3 tests/install/smoke.py
+      - name: Uninstall removes the programs and keeps media
+        run: |
+          bash uninstall.sh --yes
+          test -d media
+          test ! -d config
+          test -z "$(docker ps -aq --filter label=com.docker.compose.project=jellyfin)"
+      - name: Container logs
+        if: failure()
+        run: for c in $(docker ps -aq); do echo "== $(docker inspect -f '{{.Name}}' "$c")"; docker logs --tail 80 "$c" 2>&1; done

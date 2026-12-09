@@ -39,6 +39,7 @@ one that pulls container images.
    Seerr       http://127.0.0.1:5055   request a title
    Radarr      http://127.0.0.1:7878   movies
    Sonarr      http://127.0.0.1:8989   TV series
+   Bazarr      http://127.0.0.1:6767   subtitles
    Prowlarr    http://127.0.0.1:9696   indexers
    qBittorrent http://127.0.0.1:8080   downloads
 
@@ -48,19 +49,20 @@ one that pulls container images.
    or Windows machine, then the same ./install.sh again.
    A taken port names the program and asks whether to use a free port
    or abort. qBittorrent's page is 8080, which is often already used.
-   --yes does not ask: it prints QBIT_PORT and stops. Port 6881 is the download port and cannot be moved. A container named jellyfin
+   --yes does not ask: it prints QBIT_PORT and stops. Port 6881 is
+   the download port and cannot be moved. A container named jellyfin
    or qbittorrent from another setup has to be stopped and removed first.
    Its folders stay where they are.
 
 2. Add an indexer
-   In Prowlarr, open Indexers, Add Indexer, and choose Torznab.
-   Fill it from an indexer account you already have:
-
-       URL        the Torznab base URL
-       API Path   usually /api
-       API Key    the key from that account
+   In Prowlarr, open Indexers, then Add Indexer. Pick the site from the
+   list (filter by privacy or language). A public site needs nothing
+   more. A private one asks for what it uses: a username and password,
+   an API key, a passkey, or a cookie. A site that is not listed goes in
+   as Generic Torznab: its URL, API path (usually /api), and API key.
 
    Test, then Save. Sonarr and Radarr receive the indexer from Prowlarr.
+   A site behind a browser check needs the tag flaresolverr.
 
 3. Request a movie and play it
    In Seerr, sign in, search, open the match, and click Request.
@@ -127,6 +129,10 @@ one that pulls container images.
 Full write-up, including day-to-day commands:
 
     https://github.com/Cosmin-Mare/jellyfin-kit
+
+Update later (keeps settings and media):
+
+    cd ~/jellyfin-kit && ./install.sh --update
 
 Preview again without pulling images:
 

@@ -1,0 +1,5 @@
+# Scripts run in bash, including under WSL from a Windows checkout. Keep LF line endings.
+*.sh text eol=lf
+*.py text eol=lf
+*.yml text eol=lf
+.env.example text eol=lf

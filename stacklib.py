@@ -53,6 +53,7 @@ IMAGE_REPOS = {
     "SONARR": "ghcr.io/linuxserver/sonarr",
     "RADARR": "ghcr.io/linuxserver/radarr",
     "SEERR": "ghcr.io/seerr-team/seerr",
+    "BAZARR": "ghcr.io/linuxserver/bazarr",
     "FLARESOLVERR": "ghcr.io/flaresolverr/flaresolverr",
     "GLUETUN": "qmcgaw/gluetun",
 }
@@ -63,6 +64,7 @@ IMAGE_TAGS = {
     "SONARR": "4.0.20",
     "RADARR": "6.4.4",
     "SEERR": "v3.5.0",
+    "BAZARR": "1.6.2",
     "FLARESOLVERR": "v3.5.2",
     "GLUETUN": "v3.41.3",
 }
@@ -95,6 +97,8 @@ class Settings:
     sonarr_port: str = "8989"
     radarr_port: str = "7878"
     seerr_port: str = "5055"
+    bazarr_port: str = "6767"
+    subtitle_languages: str = "en"
     use_vpn: str = "1"
     vpn_service_provider: str = "ivpn"
     vpn_type: str = "openvpn"
@@ -251,7 +255,7 @@ def prompt_admin_password(current: str, assume_yes: bool) -> str:
     while True:
         generated = generate_password()
         chosen = prompt(
-            "Admin password (Jellyfin, Seerr, Sonarr, Radarr, Prowlarr, qBittorrent)",
+            "Admin password (Jellyfin, Seerr, Sonarr, Radarr, Bazarr, Prowlarr, qBittorrent)",
             generated,
             secret=True,
             assume_yes=assume_yes,
@@ -537,6 +541,24 @@ services:
       - "${{RADARR_PORT:-7878}}:7878"
     restart: unless-stopped
 
+  bazarr:
+    image: @IMAGE_BAZARR@
+    container_name: bazarr
+    environment:
+      - PUID=${{PUID}}
+      - PGID=${{PGID}}
+      - TZ=${{TZ}}
+    volumes:
+      - ${{CONFIG_DIR}}/bazarr:/config
+      - ${{MEDIA_DIR}}/movies:/movies
+      - ${{MEDIA_DIR}}/tv:/tv
+    ports:
+      - "${{BAZARR_PORT:-6767}}:6767"
+    depends_on:
+      - sonarr
+      - radarr
+    restart: unless-stopped
+
   seerr:
     image: @IMAGE_SEERR@
     container_name: seerr
@@ -671,6 +693,7 @@ def prepare_directories(settings: Settings) -> None:
         config_dir / "sonarr",
         config_dir / "radarr",
         config_dir / "seerr",
+        config_dir / "bazarr",
         media_dir / "tv",
         media_dir / "movies",
         download_dir / "completed",
@@ -910,6 +933,90 @@ def find_implementation(schemas: list[dict[str, Any]], implementation: str) -> d
     raise SetupError(f"Could not find {implementation} in schema ({names})")
 
 
+FLARESOLVERR_TAG = "flaresolverr"
+BAZARR_PROFILE_NAME = "jellyfin-kit"
+# Subtitle sites Bazarr can search without an account. Embedded subtitles are read
+# from the video file itself. Others, such as OpenSubtitles.com, need a login and are
+# left for the user to add in Bazarr.
+BAZARR_FREE_PROVIDERS = ["embeddedsubtitles", "yifysubtitles", "tvsubtitles", "gestdown", "subtitlecat"]
+BAZARR_LANGUAGE_PROVIDERS = {
+    "ro": ["titrari", "subtitrarinoi", "regielive"],
+}
+
+
+def read_bazarr_api_key(config_yaml: Path) -> str:
+    """The apikey under auth: in Bazarr's config.yaml, without a YAML library."""
+    if not config_yaml.exists():
+        return ""
+    try:
+        text = config_yaml.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    section = ""
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line[0].isspace():
+            section = line.split(":", 1)[0].strip()
+            continue
+        if section != "auth":
+            continue
+        key, _, value = line.strip().partition(":")
+        if key == "apikey":
+            return value.strip().strip("'\"")
+    return ""
+
+
+def parse_subtitle_languages(value: str) -> list[str]:
+    """Two-letter codes from 'ro, en' or 'ro en'. Order is kept, duplicates dropped. English if empty."""
+    codes = [part.strip().lower() for part in re.split(r"[,\s]+", value or "") if part.strip()]
+    return list(dict.fromkeys(codes)) or ["en"]
+
+
+def bazarr_profile_items(languages: list[str]) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": index,
+            "language": code,
+            "audio_exclude": "False",
+            "audio_only_include": "False",
+            "hi": "False",
+            "forced": "False",
+        }
+        for index, code in enumerate(languages, start=1)
+    ]
+
+
+def merge_bazarr_profile(profiles: list[dict[str, Any]], languages: list[str]) -> tuple[list[dict[str, Any]], int]:
+    """Add or update this installer's language profile. Other profiles are kept as they are."""
+    merged = [dict(profile) for profile in profiles]
+    for profile in merged:
+        if profile.get("name") == BAZARR_PROFILE_NAME:
+            profile["items"] = bazarr_profile_items(languages)
+            return merged, int(profile["profileId"])
+    next_id = max((int(profile.get("profileId", 0)) for profile in merged), default=0) + 1
+    merged.append(
+        {
+            "profileId": next_id,
+            "name": BAZARR_PROFILE_NAME,
+            "cutoff": None,
+            "items": bazarr_profile_items(languages),
+            "mustContain": [],
+            "mustNotContain": [],
+            "originalFormat": False,
+            "tag": None,
+        }
+    )
+    return merged, next_id
+
+
+def bazarr_providers(languages: list[str]) -> list[str]:
+    providers = list(BAZARR_FREE_PROVIDERS)
+    for code in languages:
+        providers.extend(BAZARR_LANGUAGE_PROVIDERS.get(code, []))
+    return list(dict.fromkeys(providers))
+
+
 class StackConfigurator:
     def __init__(
         self,
@@ -934,6 +1041,7 @@ class StackConfigurator:
                 "radarr": f"http://{host}:{settings.radarr_port}",
                 "prowlarr": f"http://{host}:{settings.prowlarr_port}",
                 "seerr": f"http://{host}:{settings.seerr_port}",
+                "bazarr": f"http://{host}:{settings.bazarr_port}",
             }
         )
         if settings.vpn_enabled:
@@ -970,6 +1078,8 @@ class StackConfigurator:
         )
         self.log("Linking Prowlarr to Sonarr and Radarr...")
         self.setup_prowlarr()
+        self.log("Linking Bazarr to Sonarr and Radarr for subtitles...")
+        self.setup_bazarr()
         self.log("Creating the Seerr request account and service links...")
         self.setup_seerr()
 
@@ -1426,12 +1536,16 @@ class StackConfigurator:
             self.log("Warning: this Prowlarr build has no FlareSolverr proxy schema.")
             return
         fields = apply_field_values(schema.get("fields") or [], {"host": self.flaresolverr_internal})
+        # Prowlarr only sends an indexer through a proxy that shares one of its tags.
+        # An untagged proxy is never used, so the proxy gets this tag, and an
+        # indexer behind Cloudflare's browser check gets the same tag.
+        tag_id = self._ensure_prowlarr_tag(client, FLARESOLVERR_TAG)
         payload = {
             "name": "FlareSolverr",
             "fields": fields,
             "implementation": "FlareSolverr",
             "configContract": schema.get("configContract", "FlareSolverrSettings"),
-            "tags": [],
+            "tags": [tag_id],
         }
         _, current = client.request("GET", "/api/v1/indexerProxy")
         existing = next((item for item in current if item.get("name") == "FlareSolverr"), None) if isinstance(current, list) else None
@@ -1440,6 +1554,71 @@ class StackConfigurator:
             client.request("PUT", f"/api/v1/indexerProxy/{existing['id']}", json_body=payload)
         else:
             client.request("POST", "/api/v1/indexerProxy", json_body=payload, expected=(200, 201))
+
+    def _ensure_prowlarr_tag(self, client: ApiClient, label: str) -> int:
+        _, tags = client.request("GET", "/api/v1/tag")
+        for tag in tags if isinstance(tags, list) else []:
+            if str(tag.get("label", "")).lower() == label:
+                return int(tag["id"])
+        _, created = client.request("POST", "/api/v1/tag", json_body={"label": label}, expected=(200, 201))
+        return int(created["id"])
+
+    def setup_bazarr(self) -> None:
+        """Sign Bazarr in with the admin login, link Sonarr and Radarr, and set subtitle languages."""
+        config_yaml = self.config_dir / "bazarr" / "config" / "config.yaml"
+        url = self.urls["bazarr"]
+        wait_until(
+            "Bazarr",
+            lambda: bool(read_bazarr_api_key(config_yaml)) and service_is_up(url + "/api/system/ping"),
+        )
+        client = ApiClient(url)
+        client.headers["X-API-KEY"] = read_bazarr_api_key(config_yaml)
+        languages = parse_subtitle_languages(self.settings.subtitle_languages)
+
+        _, known = client.request("GET", "/api/system/languages")
+        known_codes = {str(item.get("code2")) for item in known} if isinstance(known, list) else set()
+        unknown = [code for code in languages if known_codes and code not in known_codes]
+        if unknown:
+            raise SetupError(
+                f"Bazarr does not know the subtitle language code {', '.join(unknown)}.\n\n"
+                "Use two-letter codes, such as SUBTITLE_LANGUAGES=ro,en in .env, then rerun ./install.sh."
+            )
+        enabled = [str(item["code2"]) for item in known if isinstance(known, list) and item.get("enabled")]
+        _, profiles = client.request("GET", "/api/system/languages/profiles")
+        profiles = profiles if isinstance(profiles, list) else []
+        profiles, profile_id = merge_bazarr_profile(profiles, languages)
+        # Keep providers the user turned on, such as an OpenSubtitles.com account.
+        _, current = client.request("GET", "/api/system/settings")
+        general = current.get("general", {}) if isinstance(current, dict) else {}
+        chosen = general.get("enabled_providers") or []
+        providers = list(dict.fromkeys([*bazarr_providers(languages), *[str(p) for p in chosen]]))
+
+        form: dict[str, Any] = {
+            "settings-general-use_sonarr": "true",
+            "settings-general-use_radarr": "true",
+            "settings-sonarr-ip": "sonarr",
+            "settings-sonarr-port": "8989",
+            "settings-sonarr-base_url": "/",
+            "settings-sonarr-ssl": "false",
+            "settings-sonarr-apikey": self.api_keys.get("sonarr", ""),
+            "settings-radarr-ip": "radarr",
+            "settings-radarr-port": "7878",
+            "settings-radarr-base_url": "/",
+            "settings-radarr-ssl": "false",
+            "settings-radarr-apikey": self.api_keys.get("radarr", ""),
+            "settings-general-serie_default_enabled": "true",
+            "settings-general-serie_default_profile": str(profile_id),
+            "settings-general-movie_default_enabled": "true",
+            "settings-general-movie_default_profile": str(profile_id),
+            "settings-general-enabled_providers": providers,
+            "settings-auth-type": "form",
+            "settings-auth-username": self.settings.admin_user,
+            "settings-auth-password": self.settings.admin_password,
+            "languages-enabled": sorted(set(enabled) | set(languages)),
+            "languages-profiles": json.dumps(profiles),
+        }
+        client.request("POST", "/api/system/settings", form=form)
+        self.api_keys["bazarr"] = client.headers["X-API-KEY"]
 
     def setup_seerr(self) -> None:
         client = ApiClient(self.urls["seerr"])
@@ -2539,6 +2718,7 @@ def web_ui_pages(settings: Settings) -> list[tuple[str, str]]:
         ("Search", settings.seerr_port),
         ("Movies", settings.radarr_port),
         ("TV", settings.sonarr_port),
+        ("Subtitles", settings.bazarr_port),
         ("Indexers", settings.prowlarr_port),
         ("Downloads", settings.qbit_port),
     ]
@@ -3122,6 +3302,7 @@ def collect_settings(
     no_vpn: bool,
     remote: str | None = None,
     max_quality: str | None = None,
+    subtitles: str | None = None,
 ) -> tuple[Settings, dict[str, str]]:
     existing = merged_env()
     settings = Settings.from_mapping(existing)
@@ -3147,6 +3328,15 @@ def collect_settings(
         settings.max_quality = "2160" if allow_4k else "1080"
     if settings.max_quality.strip() not in {"1080", "2160"}:
         settings.max_quality = "1080"
+    if subtitles:
+        settings.subtitle_languages = subtitles
+    elif "SUBTITLE_LANGUAGES" not in existing:
+        settings.subtitle_languages = prompt(
+            "Subtitle languages for Bazarr, as two-letter codes in order of preference (for example ro,en)",
+            settings.subtitle_languages or "en",
+            assume_yes=assume_yes,
+        )
+    settings.subtitle_languages = ",".join(parse_subtitle_languages(settings.subtitle_languages))
 
     if no_vpn:
         settings.use_vpn = "0"
@@ -3229,6 +3419,34 @@ def compose_up(use_vpn: bool, services: list[str] | None = None) -> None:
     subprocess.run(command, check=True, cwd=ROOT)
 
 
+def compose_pull(use_vpn: bool) -> None:
+    """Download every image the compose file names, so a moved tag or latest gets the new build."""
+    compose_file = ROOT / ("docker-compose.yml" if use_vpn else "docker-compose.novpn.yml")
+    subprocess.run(docker_command() + ["compose", "-f", str(compose_file), "pull"], check=True, cwd=ROOT)
+
+
+def compose_image_tags(text: str) -> dict[str, str]:
+    """IMAGE_TAG_<NAME> defaults written in a compose file, such as {'SONARR': '4.0.20'}."""
+    return dict(re.findall(r"\$\{IMAGE_TAG_([A-Z]+):-([^}]+)\}", text))
+
+
+def effective_image_tags(defaults: Mapping[str, str], env: Mapping[str, str]) -> dict[str, str]:
+    """The tag each program runs at: the .env choice when there is one, else the installer's version."""
+    return {name: env.get(f"{IMAGE_TAG_PREFIX}{name}") or tag for name, tag in defaults.items()}
+
+
+def describe_version_changes(before: Mapping[str, str], after: Mapping[str, str]) -> list[str]:
+    lines = []
+    for name, tag in after.items():
+        old = before.get(name)
+        label = name.title().replace("Qbittorrent", "qBittorrent").replace("Flaresolverr", "FlareSolverr")
+        if old is None:
+            lines.append(f"  {label}: now {tag}")
+        elif old != tag:
+            lines.append(f"  {label}: {old} -> {tag}")
+    return lines
+
+
 def restart_service(service: str, use_vpn: bool) -> None:
     compose_file = ROOT / ("docker-compose.yml" if use_vpn else "docker-compose.novpn.yml")
     command = docker_command() + ["compose", "-f", str(compose_file), "restart", service]
@@ -3247,12 +3465,15 @@ def credentials_text(settings: Settings, api_keys: Mapping[str, str], remote_not
         f"Requests     http://127.0.0.1:{settings.seerr_port}",
         f"Sonarr       http://127.0.0.1:{settings.sonarr_port}",
         f"Radarr       http://127.0.0.1:{settings.radarr_port}",
+        f"Bazarr       http://127.0.0.1:{settings.bazarr_port}",
         f"Prowlarr     http://127.0.0.1:{settings.prowlarr_port}",
         f"qBittorrent  http://127.0.0.1:{settings.qbit_port}",
         "",
         f"Sonarr API key:   {api_keys.get('sonarr', '')}",
         f"Radarr API key:   {api_keys.get('radarr', '')}",
         f"Prowlarr API key: {api_keys.get('prowlarr', '')}",
+        f"Bazarr API key:   {api_keys.get('bazarr', '')}",
+        f"Subtitles:  {', '.join(parse_subtitle_languages(settings.subtitle_languages))}",
         "",
         f"Libraries:  {settings.media_dir.rstrip('/')}/movies and {settings.media_dir.rstrip('/')}/tv",
         f"Downloads:  {settings.download_dir.rstrip('/')}/completed and {settings.download_dir.rstrip('/')}/incomplete",
@@ -3324,6 +3545,7 @@ APP_PARTS = (
     ("seerr", "Seerr"),
     ("radarr", "Radarr"),
     ("sonarr", "Sonarr"),
+    ("bazarr", "Bazarr"),
     ("prowlarr", "Prowlarr"),
     ("qbittorrent", "qBittorrent"),
     ("flaresolverr", "FlareSolverr"),
@@ -3336,7 +3558,7 @@ TORRENT_PORT = "6881"
 
 
 def required_container_names(use_vpn: bool, cloudflare: bool = False) -> list[str]:
-    names = ["jellyfin", "qbittorrent", "prowlarr", "flaresolverr", "sonarr", "radarr", "seerr"]
+    names = ["jellyfin", "qbittorrent", "prowlarr", "flaresolverr", "sonarr", "radarr", "seerr", "bazarr"]
     if use_vpn:
         names.append("gluetun")
     if cloudflare:
@@ -3351,6 +3573,7 @@ def required_host_ports(settings: Settings) -> list[tuple[str, str, str]]:
         (str(settings.seerr_port), "Seerr", "SEERR_PORT"),
         (str(settings.radarr_port), "Radarr", "RADARR_PORT"),
         (str(settings.sonarr_port), "Sonarr", "SONARR_PORT"),
+        (str(settings.bazarr_port), "Bazarr", "BAZARR_PORT"),
         (str(settings.prowlarr_port), "Prowlarr", "PROWLARR_PORT"),
         (str(settings.flaresolverr_port), "FlareSolverr", "FLARESOLVERR_PORT"),
         (str(settings.qbit_port), "qBittorrent", "QBIT_PORT"),
@@ -3414,6 +3637,7 @@ PORT_ATTRS = {
     "SEERR_PORT": "seerr_port",
     "RADARR_PORT": "radarr_port",
     "SONARR_PORT": "sonarr_port",
+    "BAZARR_PORT": "bazarr_port",
     "PROWLARR_PORT": "prowlarr_port",
     "FLARESOLVERR_PORT": "flaresolverr_port",
     "QBIT_PORT": "qbit_port",
@@ -3711,7 +3935,7 @@ def review_existing(settings: Settings, assume_yes: bool) -> bool:
         env_exists=ENV_PATH.exists(),
     )
     if not present:
-        print("Installing Jellyfin, Seerr, Radarr, Sonarr, Prowlarr, qBittorrent, and FlareSolverr.")
+        print("Installing Jellyfin, Seerr, Radarr, Sonarr, Bazarr, Prowlarr, qBittorrent, and FlareSolverr.")
         return True
     print("Already on this computer:")
     for item in present:
@@ -3734,9 +3958,11 @@ def install(
     remote: str | None = None,
     save_credentials: bool | None = None,
     max_quality: str | None = None,
+    subtitles: str | None = None,
+    update: bool = False,
 ) -> None:
     settings, extras = collect_settings(
-        assume_yes=assume_yes, no_vpn=no_vpn, remote=remote, max_quality=max_quality
+        assume_yes=assume_yes, no_vpn=no_vpn, remote=remote, max_quality=max_quality, subtitles=subtitles
     )
     repair = review_existing(settings, assume_yes=assume_yes)
     write_env_file(ENV_PATH, settings, extras)
@@ -3774,6 +4000,11 @@ def install(
                 continue
             raise SetupError(blocked)
     prepare_directories(settings)
+    compose_path = ROOT / ("docker-compose.yml" if settings.vpn_enabled else "docker-compose.novpn.yml")
+    env_now = merged_env()
+    before_tags = effective_image_tags(
+        compose_image_tags(compose_path.read_text(encoding="utf-8")) if compose_path.exists() else {}, env_now
+    )
     (ROOT / "docker-compose.yml").write_text(
         render_compose(True, gluetun_names, cloudflare=use_tunnel, cloudflare_local=local_tunnel),
         encoding="utf-8",
@@ -3782,6 +4013,14 @@ def install(
         render_compose(False, cloudflare=use_tunnel, cloudflare_local=local_tunnel),
         encoding="utf-8",
     )
+    if update and not configure_only:
+        after_tags = effective_image_tags(IMAGE_TAGS, env_now)
+        changes = describe_version_changes(before_tags, after_tags)
+        print("Version changes:" if changes else "No pinned version changed. Checking for newer builds of the same tags...")
+        for line in changes:
+            print(line)
+        print("Downloading images...")
+        compose_pull(settings.vpn_enabled)
     if not configure_only:
         print("Starting containers..." if repair else "Starting anything that is not running yet...")
         compose_up(settings.vpn_enabled)
@@ -3886,6 +4125,16 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["1080", "2160"],
         help="Highest quality Sonarr and Radarr may grab. Default 1080. 2160 allows 4K.",
     )
+    parser.add_argument(
+        "--update",
+        action="store_true",
+        help="Get the newest installer, download newer images, and restart what changed. Keeps settings and media.",
+    )
+    parser.add_argument(
+        "--subtitles",
+        metavar="CODES",
+        help="Subtitle languages for Bazarr, two-letter codes in order of preference, such as ro,en. Default en.",
+    )
     parser.add_argument("--configure-only", action="store_true", help="Skip docker compose and only configure running apps.")
     parser.add_argument("--render-only", action="store_true", help="Write compose files and exit.")
     parser.add_argument(
@@ -3915,6 +4164,8 @@ def main(argv: list[str] | None = None) -> int:
             remote=args.remote,
             save_credentials=False if args.no_credentials_file else None,
             max_quality=args.max_quality,
+            subtitles=args.subtitles,
+            update=args.update,
         )
     except SetupError as error:
         print(f"error: {error}", file=sys.stderr)

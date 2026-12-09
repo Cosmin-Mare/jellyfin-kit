@@ -72,6 +72,22 @@ class AppState:
         self.library_syncs = 0
         self.calls = []
         self.first_user_ready = False
+        self.bazarr_languages = {"en": False, "fr": True, "ro": False}
+        self.bazarr_profiles = [
+            {
+                "profileId": 1,
+                "name": "Mine",
+                "cutoff": None,
+                "items": [{"id": 1, "language": "fr", "audio_exclude": "False", "hi": "False", "forced": "False"}],
+                "mustContain": [],
+                "mustNotContain": [],
+                "originalFormat": False,
+                "tag": None,
+            }
+        ]
+        self.bazarr_settings = {"general": {"enabled_providers": ["opensubtitlescom"]}, "auth": {}, "sonarr": {}, "radarr": {}}
+        self.bazarr_posts = 0
+        self.tags = [{"id": 1, "label": "mine"}]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -106,6 +122,10 @@ class Handler(BaseHTTPRequestHandler):
         body = self._parse_body(raw)
         self.app.calls.append((self.role, method, path))
         key = self.headers.get("X-Api-Key")
+        if path.startswith("/api/") and self.role == "bazarr" and path != "/api/system/ping":
+            if self.headers.get("X-API-KEY") != "bazarr-key":
+                self._send(401, {"error": "unauthorized"})
+                return
         if path.startswith("/api/") and self.role in {"sonarr", "radarr", "prowlarr"}:
             expected = {"sonarr": "sonarr-key", "radarr": "radarr-key", "prowlarr": "prowlarr-key"}[self.role]
             if key != expected:
@@ -156,7 +176,37 @@ class Handler(BaseHTTPRequestHandler):
             return self._prowlarr(method, path, body)
         if role == "seerr":
             return self._seerr(method, path, query, body)
+        if role == "bazarr":
+            return self._bazarr(method, path, body)
         return 404, {"error": "no role"}, "json"
+
+    def _bazarr(self, method, path, body):
+        app = self.app
+        if path == "/api/system/ping":
+            return 200, {"status": "OK"}, "json"
+        if path == "/api/system/languages" and method == "GET":
+            return 200, [{"code2": code, "enabled": on} for code, on in app.bazarr_languages.items()], "json"
+        if path == "/api/system/languages/profiles" and method == "GET":
+            return 200, app.bazarr_profiles, "json"
+        if path == "/api/system/settings" and method == "GET":
+            return 200, app.bazarr_settings, "json"
+        if path == "/api/system/settings" and method == "POST":
+            app.bazarr_posts += 1
+            as_list = lambda value: value if isinstance(value, list) else [value]
+            enabled = as_list(body.pop("languages-enabled", []))
+            if enabled:
+                app.bazarr_languages = {code: code in enabled for code in app.bazarr_languages}
+            profiles = body.pop("languages-profiles", "")
+            if profiles:
+                # Bazarr replaces the whole set: profiles left out are deleted.
+                app.bazarr_profiles = json.loads(profiles)
+            for key, value in body.items():
+                _, section, name = key.split("-", 2)
+                if name == "enabled_providers":
+                    value = as_list(value)
+                app.bazarr_settings.setdefault(section, {})[name] = value
+            return 204, "", "empty"
+        return 404, {"error": path}, "json"
 
     def _jellyfin(self, method, path, query, body):
         app = self.app
@@ -319,6 +369,12 @@ class Handler(BaseHTTPRequestHandler):
                     "fields": [{"name": "host", "value": ""}],
                 }
             ], "json"
+        if path == "/api/v1/tag" and method == "GET":
+            return 200, app.tags, "json"
+        if path == "/api/v1/tag" and method == "POST":
+            tag = {"id": len(app.tags) + 1, "label": body["label"]}
+            app.tags.append(tag)
+            return 201, tag, "json"
         if path == "/api/v1/indexerProxy" and method == "GET":
             return 200, app.proxies, "json"
         if path == "/api/v1/indexerProxy" and method == "POST":
@@ -588,7 +644,7 @@ class StacklibTests(unittest.TestCase):
             os.environ.update(saved)
 
     def _run_configure(self, use_vpn: str):
-        roles = ("jellyfin", "qbit", "sonarr", "radarr", "prowlarr", "seerr")
+        roles = ("jellyfin", "qbit", "sonarr", "radarr", "prowlarr", "seerr", "bazarr")
         states = {role: AppState() for role in roles}
         servers = [serve(role, states[role]) for role in roles]
 
@@ -605,7 +661,13 @@ class StacklibTests(unittest.TestCase):
                 folder = config / name
                 folder.mkdir()
                 (folder / "config.xml").write_text(f"<Config><ApiKey>{key}</ApiKey></Config>")
-            settings = stacklib.Settings(admin_user="admin", admin_password="test-password", use_vpn=use_vpn)
+            (config / "bazarr" / "config").mkdir(parents=True)
+            (config / "bazarr" / "config" / "config.yaml").write_text(
+                "general:\n  port: 6767\nauth:\n  apikey: bazarr-key\n  type: null\nsonarr:\n  apikey: ''\n"
+            )
+            settings = stacklib.Settings(
+                admin_user="admin", admin_password="test-password", use_vpn=use_vpn, subtitle_languages="ro,en"
+            )
             configurator = stacklib.StackConfigurator(settings, urls=urls, config_dir=config, log=lambda *_args: None)
             configurator.configure()
             configurator.configure()
@@ -663,6 +725,10 @@ class StacklibTests(unittest.TestCase):
         self.assertEqual(field_value(sonarr, "prowlarrUrl"), "http://gluetun:9696")
         self.assertEqual(field_value(radarr, "baseUrl"), "http://radarr:7878")
         self.assertEqual(field_value(prowlarr.proxies[0], "host"), "http://127.0.0.1:8191")
+        # The proxy carries a tag, or Prowlarr never uses it. The tag is made once.
+        self.assertEqual(prowlarr.tags, [{"id": 1, "label": "mine"}, {"id": 2, "label": "flaresolverr"}])
+        self.assertEqual(len(prowlarr.proxies), 1)
+        self.assertEqual(prowlarr.proxies[0]["tags"], [2])
         self.assertTrue(seerr.seerr_initialized)
         self.assertEqual(seerr.seerr_setup["hostname"], "jellyfin")
         self.assertEqual(seerr.seerr_setup["serverType"], 2)
@@ -676,6 +742,30 @@ class StacklibTests(unittest.TestCase):
         self.assertEqual(len(seerr.seerr_services["sonarr"]), 1)
         self.assertEqual(len(seerr.seerr_services["radarr"]), 1)
 
+        bazarr = states["bazarr"]
+        self.assertEqual(bazarr.bazarr_posts, 2)
+        general = bazarr.bazarr_settings["general"]
+        self.assertEqual(general["use_sonarr"], "true")
+        self.assertEqual(general["use_radarr"], "true")
+        self.assertEqual(bazarr.bazarr_settings["sonarr"]["ip"], "sonarr")
+        self.assertEqual(bazarr.bazarr_settings["sonarr"]["apikey"], "sonarr-key")
+        self.assertEqual(bazarr.bazarr_settings["radarr"]["ip"], "radarr")
+        self.assertEqual(bazarr.bazarr_settings["radarr"]["apikey"], "radarr-key")
+        self.assertEqual(bazarr.bazarr_settings["auth"]["username"], "admin")
+        self.assertEqual(bazarr.bazarr_settings["auth"]["password"], "test-password")
+        self.assertEqual(bazarr.bazarr_settings["auth"]["type"], "form")
+        # The user's own profile, provider, and language survive two runs. Ours is added once.
+        names = [profile["name"] for profile in bazarr.bazarr_profiles]
+        self.assertEqual(names, ["Mine", "jellyfin-kit"])
+        ours = bazarr.bazarr_profiles[1]
+        self.assertEqual([item["language"] for item in ours["items"]], ["ro", "en"])
+        self.assertEqual(general["serie_default_profile"], str(ours["profileId"]))
+        self.assertEqual(general["movie_default_profile"], str(ours["profileId"]))
+        self.assertIn("opensubtitlescom", general["enabled_providers"])
+        self.assertIn("titrari", general["enabled_providers"])
+        self.assertEqual(len(general["enabled_providers"]), len(set(general["enabled_providers"])))
+        self.assertEqual(bazarr.bazarr_languages, {"en": True, "fr": True, "ro": True})
+
     def test_direct_mode_uses_container_hostnames(self):
         states = self._run_configure("0")
         self.assertNotIn("current_network_interface", states["qbit"].qbit_prefs)
@@ -683,6 +773,75 @@ class StacklibTests(unittest.TestCase):
         sonarr = next(item for item in states["prowlarr"].applications if item["name"] == "Sonarr")
         self.assertEqual(field_value(sonarr, "prowlarrUrl"), "http://prowlarr:9696")
         self.assertEqual(field_value(states["prowlarr"].proxies[0], "host"), "http://flaresolverr:8191")
+
+    def test_bazarr_api_key_is_read_from_auth_section(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.yaml"
+            self.assertEqual(stacklib.read_bazarr_api_key(path), "")
+            path.write_text(
+                "general:\n  apikey: not-this-one\nauth:\n  type: form\n  apikey: 'abc123'\n  password: ''\n"
+                "sonarr:\n  apikey: nor-this\n"
+            )
+            self.assertEqual(stacklib.read_bazarr_api_key(path), "abc123")
+
+    def test_subtitle_languages_are_parsed_and_ordered(self):
+        self.assertEqual(stacklib.parse_subtitle_languages("RO, en ro"), ["ro", "en"])
+        self.assertEqual(stacklib.parse_subtitle_languages(""), ["en"])
+        self.assertIn("titrari", stacklib.bazarr_providers(["ro"]))
+        self.assertNotIn("titrari", stacklib.bazarr_providers(["en"]))
+        args = stacklib.build_parser().parse_args(["--subtitles", "ro,en"])
+        self.assertEqual(args.subtitles, "ro,en")
+        self._cleared_settings_env()
+        os.environ["ADMIN_PASSWORD"] = "correct horse"
+        self.addCleanup(lambda: os.environ.pop("ADMIN_PASSWORD", None))
+        with TemporaryDirectory() as tmp:
+            with unittest.mock.patch.object(stacklib, "ENV_PATH", Path(tmp) / ".env"):
+                settings, _ = stacklib.collect_settings(assume_yes=True, no_vpn=True)
+                self.assertEqual(settings.subtitle_languages, "en")
+                settings, _ = stacklib.collect_settings(assume_yes=True, no_vpn=True, subtitles="ro en")
+                self.assertEqual(settings.subtitle_languages, "ro,en")
+
+    def test_unknown_subtitle_language_names_the_setting(self):
+        app = AppState()
+        server = serve("bazarr", app)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        with TemporaryDirectory() as tmp:
+            config = Path(tmp)
+            (config / "bazarr" / "config").mkdir(parents=True)
+            (config / "bazarr" / "config" / "config.yaml").write_text("auth:\n  apikey: bazarr-key\n")
+            settings = stacklib.Settings(admin_password="test-password", subtitle_languages="xx")
+            configurator = stacklib.StackConfigurator(
+                settings,
+                urls={"bazarr": f"http://127.0.0.1:{server.server_address[1]}"},
+                config_dir=config,
+                log=lambda *_args: None,
+            )
+            with self.assertRaises(stacklib.SetupError) as raised:
+                configurator.setup_bazarr()
+        self.assertIn("SUBTITLE_LANGUAGES", str(raised.exception))
+        self.assertEqual(app.bazarr_posts, 0)
+
+    def test_bazarr_is_in_compose_with_the_same_library_paths(self):
+        for text in (stacklib.render_compose(True), stacklib.render_compose(False)):
+            block = text.split("  bazarr:\n", 1)[1].split("\n\n", 1)[0]
+            self.assertIn("${MEDIA_DIR}/movies:/movies", block)
+            self.assertIn("${MEDIA_DIR}/tv:/tv", block)
+            self.assertIn("${BAZARR_PORT:-6767}:6767", block)
+            self.assertNotIn("network_mode", block)
+        self.assertIn("bazarr", stacklib.required_container_names(use_vpn=False))
+
+    def test_update_reports_version_changes(self):
+        old = 'image: ghcr.io/linuxserver/sonarr:${IMAGE_TAG_SONARR:-4.0.20}\n  image: ghcr.io/linuxserver/radarr:${IMAGE_TAG_RADARR:-6.4.4}\n'
+        before = stacklib.effective_image_tags(stacklib.compose_image_tags(old), {"IMAGE_TAG_RADARR": "6.5.0"})
+        self.assertEqual(before, {"SONARR": "4.0.20", "RADARR": "6.5.0"})
+        after = stacklib.effective_image_tags(
+            {"SONARR": "4.0.21", "RADARR": "6.4.9", "BAZARR": "1.6.2"}, {"IMAGE_TAG_RADARR": "6.5.0"}
+        )
+        changes = stacklib.describe_version_changes(before, after)
+        self.assertEqual(changes, ["  Sonarr: 4.0.20 -> 4.0.21", "  Bazarr: now 1.6.2"])
+        self.assertEqual(stacklib.compose_image_tags(stacklib.render_compose(True)), stacklib.IMAGE_TAGS)
+        self.assertTrue(stacklib.build_parser().parse_args(["--update"]).update)
 
     def test_auth_patch_relaxes_servarr_login(self):
         with TemporaryDirectory() as tmp:
