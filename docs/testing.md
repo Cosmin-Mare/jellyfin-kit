@@ -11,7 +11,7 @@ The install tests run on every push and pull request, and every Monday on their 
 | No Docker | macOS | Without Docker, the install stops and says to install Docker Desktop |
 | Bootstrap | Debian 12 and 13, Ubuntu 22.04 and 24.04, Fedora 42, Rocky 9, Alma 9, Arch, openSUSE Tumbleweed, Alpine | From a bare container, as root, with no Python and no sudo: `curl … \| bash` fetches the installer, installs Python with that system's package manager, and passes the unit tests on that Python |
 | Bootstrap (WSL) | Windows, WSL 2 Ubuntu 24.04 | Unit tests, dry run, and compose files inside WSL |
-| Full install from scratch | Debian 12, Ubuntu 24.04, Fedora 42 containers | The installer installs Docker itself, starts it without systemd, brings up every program, and links them. A second run, then `--update`, must keep everything working. |
+| Full install from scratch | Debian 12, Ubuntu 24.04, Fedora 42 containers | The installer installs Docker itself, starts it without systemd, brings up every program, and links them. It starts from an older Bazarr; `--update` must report and apply the newer one, and a second run must change nothing. Then uninstall: the programs are gone, `media/` is kept. |
 | Full install, update, uninstall | GitHub's Ubuntu 22.04, 24.04, and 24.04 ARM machines | Install, rerun, `--update`, then uninstall: the programs are gone, `media/` is kept |
 
 After each full install, [`tests/install/smoke.py`](../tests/install/smoke.py) signs in to Jellyfin and qBittorrent, checks Sonarr's and Radarr's library folders and download client, Prowlarr's links to both and its tagged FlareSolverr proxy, that Seerr finished its setup, and that Bazarr is linked to Sonarr and Radarr with the chosen languages.
