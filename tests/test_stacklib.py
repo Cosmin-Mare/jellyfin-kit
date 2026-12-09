@@ -831,6 +831,28 @@ class StacklibTests(unittest.TestCase):
             self.assertNotIn("network_mode", block)
         self.assertIn("bazarr", stacklib.required_container_names(use_vpn=False))
 
+    def test_compose_retries_after_a_registry_refusal(self):
+        calls, waits = [], []
+
+        def flaky(command, check, cwd):
+            calls.append(command)
+            if len(calls) < 3:
+                raise subprocess.CalledProcessError(1, command)
+
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            stacklib.run_compose_with_retries(["docker", "compose", "up"], "Starting", waits=(1, 2), run=flaky, sleep=waits.append)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(waits, [1, 2])
+        self.assertIn("attempt 3 of 3", err.getvalue())
+
+        def broken(command, check, cwd):
+            raise subprocess.CalledProcessError(1, command)
+
+        waits.clear()
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(subprocess.CalledProcessError):
+            stacklib.run_compose_with_retries(["docker", "compose", "up"], "Starting", waits=(1, 2), run=broken, sleep=waits.append)
+        self.assertEqual(waits, [1, 2])
+
     def test_update_reports_version_changes(self):
         old = 'image: ghcr.io/linuxserver/sonarr:${IMAGE_TAG_SONARR:-4.0.20}\n  image: ghcr.io/linuxserver/radarr:${IMAGE_TAG_RADARR:-6.4.4}\n'
         before = stacklib.effective_image_tags(stacklib.compose_image_tags(old), {"IMAGE_TAG_RADARR": "6.5.0"})
