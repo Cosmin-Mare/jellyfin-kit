@@ -32,7 +32,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Pinned: ubuntu-latest moved to 26.04, which has no Python 3.9 build.
+        os: [ubuntu-24.04, macos-latest]
         python: ["3.9", "3.13"]
     steps:
       - uses: actions/checkout@v4
@@ -108,7 +109,8 @@ jobs:
 
   full-from-scratch:
     name: Full install from scratch on ${{ matrix.image }}
-    runs-on: ubuntu-latest
+    # Pinned: on the 26.04 host, dockerd inside a privileged container stops the run.
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
       fail-fast: false

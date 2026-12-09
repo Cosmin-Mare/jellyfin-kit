@@ -18,6 +18,16 @@
 #            Needs --privileged. smoke.py checks the result after each step.
 set -eu
 
+# When a run fails after the installer started Docker, show why Docker stopped.
+show_docker_log() {
+  status=$?
+  if [ "$status" -ne 0 ] && [ -f /var/log/dockerd.log ]; then
+    echo "== exit $status; last lines of /var/log/dockerd.log" >&2
+    tail -n 60 /var/log/dockerd.log >&2
+  fi
+}
+trap show_docker_log EXIT
+
 MODE="${1:-bootstrap}"
 
 echo "== $(. /etc/os-release && echo "$PRETTY_NAME") ($(uname -m)), mode: $MODE"
