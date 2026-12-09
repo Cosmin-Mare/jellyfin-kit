@@ -449,6 +449,13 @@ def field_value(payload, name):
 
 
 class StacklibTests(unittest.TestCase):
+    def setUp(self):
+        # Nobody answers prompts in tests. Without this, a run inside a terminal
+        # (WSL, or by hand) stops at the first question and waits forever.
+        patcher = unittest.mock.patch.object(stacklib, "can_prompt", return_value=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_short_password_is_rejected(self):
         self.assertIn("6", stacklib.password_problem("1234"))
         self.assertEqual(stacklib.password_problem("123456"), "")

@@ -89,6 +89,7 @@ jobs:
   bootstrap-wsl:
     name: Bootstrap on Windows (WSL, Ubuntu 24.04)
     runs-on: windows-latest
+    timeout-minutes: 20
     defaults:
       run:
         shell: wsl-bash {0}
