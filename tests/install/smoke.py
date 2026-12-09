@@ -113,6 +113,13 @@ def bazarr() -> None:
     assert current["general"]["use_radarr"] is True, "Radarr is not on"
     assert current["sonarr"]["apikey"] == stacklib.read_api_key(config / "sonarr" / "config.xml"), "wrong Sonarr key"
     assert current["auth"]["username"] == settings.admin_user, "admin login not set"
+    login = stacklib.ApiClient(f"{base}:{settings.bazarr_port}")
+    login.request(
+        "POST",
+        "/api/system/account",
+        form={"action": "login", "username": settings.admin_user, "password": settings.admin_password},
+        expected=(204,),
+    )
     _, profiles = client.request("GET", "/api/system/languages/profiles")
     ours = [item for item in profiles if item["name"] == stacklib.BAZARR_PROFILE_NAME]
     assert ours, "language profile missing"

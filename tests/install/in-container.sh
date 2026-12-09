@@ -11,9 +11,11 @@
 # bootstrap: the piped install path with --dry-run. The installer has to fetch
 #            itself, install Python with the distro's package manager, and pass
 #            its unit tests on that Python.
-# full:      the real install, --yes --no-vpn, a second run, then --update. The installer installs Docker and
-#            starts it without systemd, brings the stack up, and links it.
-#            Needs --privileged. Then smoke.py checks the result.
+# full:      the real install with --yes --no-vpn, from a copy pinned to an older
+#            Bazarr. The installer installs Docker, starts it without systemd,
+#            brings the stack up, and links it. Then a second run, --update
+#            (which must report and apply the Bazarr upgrade), and uninstall.
+#            Needs --privileged. smoke.py checks the result after each step.
 set -eu
 
 MODE="${1:-bootstrap}"
@@ -72,14 +74,39 @@ if [ "$MODE" = "bootstrap" ]; then
 fi
 
 if [ "$MODE" = "full" ]; then
-  bash -s -- --yes --no-vpn </src/install.sh
+  # Install from an "older release": the same code with Bazarr pinned one version
+  # back. --update then has to move it forward, the way a real update does.
+  new_tag="$(sed -n 's/^    "BAZARR": "\([^/"]*\)",$/\1/p' "$work/jellyfin-kit-main/stacklib.py")"
+  old_tag="${OLD_BAZARR_TAG:-1.6.1}"
+  mkdir -p "$work/old"
+  cp -R "$work/jellyfin-kit-main" "$work/old/jellyfin-kit-main"
+  sed -i "s/^    \"BAZARR\": \"$new_tag\",\$/    \"BAZARR\": \"$old_tag\",/" "$work/old/jellyfin-kit-main/stacklib.py"
+  grep -q "\"BAZARR\": \"$old_tag\"" "$work/old/jellyfin-kit-main/stacklib.py"
+  tar -C "$work/old" -czf "$work/old.tar.gz" jellyfin-kit-main
+
+  JELLYFIN_KIT_URL="file://$work/old.tar.gz" bash -s -- --yes --no-vpn </src/install.sh
   python3 "$KIT/tests/install/smoke.py" "$KIT"
+  docker ps --format '{{.Image}}' | grep -qx "ghcr.io/linuxserver/bazarr:$old_tag"
+
   echo "== second run must change nothing and still pass"
   (cd "$KIT" && bash install.sh --yes --no-vpn)
   python3 "$KIT/tests/install/smoke.py" "$KIT"
-  echo "== --update refreshes the installer, pulls images, and keeps the links"
-  (cd "$KIT" && bash install.sh --yes --no-vpn --update)
+
+  echo "== --update must report Bazarr $old_tag -> $new_tag, move it, and keep the links"
+  # No pipefail in POSIX sh, so log to a file instead of piping to tee.
+  (cd "$KIT" && bash install.sh --yes --no-vpn --update) >"$work/update.log" 2>&1 || { cat "$work/update.log"; exit 1; }
+  cat "$work/update.log"
+  grep -q "Bazarr: $old_tag -> $new_tag" "$work/update.log"
+  docker ps --format '{{.Image}}' | grep -qx "ghcr.io/linuxserver/bazarr:$new_tag"
   python3 "$KIT/tests/install/smoke.py" "$KIT"
+
+  echo "== uninstall removes the programs and settings, and keeps media"
+  touch "$KIT/media/movies/keep-me.mkv"
+  (cd "$KIT" && bash uninstall.sh --yes)
+  test -f "$KIT/media/movies/keep-me.mkv"
+  test ! -e "$KIT/config"
+  test ! -e "$KIT/.env"
+  test -z "$(docker ps -aq --filter label=com.docker.compose.project=jellyfin)"
   echo "== full install passed"
   exit 0
 fi
